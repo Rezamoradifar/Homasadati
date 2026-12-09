@@ -44,6 +44,10 @@ class TransientRPC(Stop):
     pass
 
 
+class ReceiptParametersRejected(Stop):
+    pass
+
+
 def rpc_error(method, detail):
     # Provider error messages may include transaction bytes, so expose only a category and code.
     code = detail.get("code")
@@ -51,6 +55,8 @@ def rpc_error(method, detail):
     message = str(detail.get("message", "")).lower()
     if "revert" in message or code == 3:
         return Stop(f"{method}: execution reverted (RPC {code}).")
+    if method == "eth_getTransactionReceipt" and code == -32602:
+        return ReceiptParametersRejected("Receipt reader rejected a locally validated hash (RPC -32602).")
     if "nonce too" in message or "underpriced" in message or "insufficient funds" in message:
         return Stop(f"{method}: node rejected the account nonce, balance or transaction price (RPC {code}).")
     if method == "eth_sendRawTransaction" and ("already known" in message or "known transaction" == message):
@@ -117,21 +123,42 @@ def load_plan():
 class NodeRPC:
     def __init__(self, url):
         self.url = url
+        self.receipt_batch = False
 
     def request(self, method, params):
+        receipt_read = method == "eth_getTransactionReceipt"
+        if receipt_read:
+            require(isinstance(params, list) and len(params) == 1 and isinstance(params[0], str)
+                    and re.fullmatch(r"0x[0-9a-fA-F]{64}", params[0]), "Receipt requires a 32-byte transaction hash.")
         attempts = 3 if method in READ_METHODS else 1
         for attempt in range(attempts):
             try:
-                return self._request_once(method, params)
-            except TransientRPC as exc:
+                if not receipt_read:
+                    return self._request_once(method, params)
+                try:
+                    result = self._request_once(method, params, self.receipt_batch)
+                except ReceiptParametersRejected:
+                    alternate = not self.receipt_batch
+                    result = self._request_once(method, params, alternate)
+                    self.receipt_batch = alternate
+                require(result is None or (isinstance(result, dict)
+                        and isinstance(result.get("transactionHash"), str)
+                        and result["transactionHash"].lower() == params[0].lower()
+                        and isinstance(result.get("blockHash"), str)
+                        and re.fullmatch(r"0x[0-9a-fA-F]{64}", result["blockHash"])
+                        and isinstance(result.get("blockNumber"), str)
+                        and re.fullmatch(r"0x[0-9a-fA-F]+", result["blockNumber"])
+                        and result.get("status") in ("0x0", "0x1")), "Invalid or conflicting mined receipt.")
+                return result
+            except (TransientRPC, ReceiptParametersRejected) as exc:
                 if attempt + 1 == attempts:
                     raise
                 print(f"{exc} Retrying read {attempt + 2}/{attempts}.", file=sys.stderr, flush=True)
-                time.sleep(0.5 * 2**attempt)
+                time.sleep((1.0 if receipt_read else 0.5) * 2**attempt)
 
-    def _request_once(self, method, params):
-        req = urllib.request.Request(self.url, data=json.dumps(
-            {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode(),
+    def _request_once(self, method, params, batch=False):
+        call = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+        req = urllib.request.Request(self.url, data=json.dumps([call] if batch else call).encode(),
             headers={"Content-Type": "application/json", "User-Agent": "HomaPlacement/1.0"})
         try:
             with urllib.request.urlopen(req, timeout=30) as response:
@@ -142,6 +169,11 @@ class NodeRPC:
                     body = json.loads(exc.read(4096))
                 except (ValueError, OSError, http.client.HTTPException):
                     body = None
+                if batch and isinstance(body, list) and len(body) == 1:
+                    body = body[0]
+                if method == "eth_getTransactionReceipt" and isinstance(body, dict) and "error" in body:
+                    require(body.get("jsonrpc") == "2.0" and type(body.get("id")) is int and body["id"] == 1
+                            and "result" not in body, "Invalid receipt RPC error response.")
                 if isinstance(body, dict) and isinstance(body.get("error"), dict):
                     raise rpc_error(method, body["error"]) from None
                 issue = TransientRPC if exc.code in (408, 425, 429, 500, 502, 503, 504) else Stop
@@ -151,7 +183,14 @@ class NodeRPC:
             if isinstance(getattr(exc, "reason", exc), ssl.SSLCertVerificationError):
                 raise Stop(f"{method}: RPC TLS certificate could not be verified.") from None
             raise TransientRPC(f"{method}: {type(exc).__name__} reading {urllib.parse.urlsplit(self.url).hostname}.") from None
-        require(isinstance(result, dict) and result.get("id") == 1, f"{method}: invalid RPC response ID.")
+        if batch:
+            require(isinstance(result, list) and len(result) == 1, "Expected one receipt RPC batch response.")
+            result = result[0]
+        require(isinstance(result, dict) and type(result.get("id")) is int and result["id"] == 1,
+                f"{method}: invalid RPC response ID.")
+        if method == "eth_getTransactionReceipt":
+            require(result.get("jsonrpc") == "2.0" and (("error" in result) != ("result" in result)),
+                    "Invalid receipt RPC response.")
         if isinstance(result.get("error"), dict):
             raise rpc_error(method, result["error"])
         require("result" in result, f"{method}: RPC response has no result.")
@@ -416,6 +455,7 @@ def send_step(rpc, plan, row, stage, account):
         require(isinstance(submitted, str) and submitted.lower() == txhash,
                 "Unexpected submission hash. Check the printed transaction before resuming.")
     complete_step(rpc, plan, row, stage, txhash, base["to"])
+    print(f"Wallet {row['label']} {stage} finalized", flush=True)
 
 
 def complete_step(rpc, plan, row, stage, txhash, target):
@@ -425,7 +465,7 @@ def complete_step(rpc, plan, row, stage, txhash, target):
         first_receipt = wait_final(rpc, txhash)
         check_placement_receipt(rpc, plan, row, stage, target, first_receipt)
         return
-    except TransientRPC as exc:
+    except (TransientRPC, ReceiptParametersRejected) as exc:
         print(f"{exc} Checking finalized receipt on a second BSC node.", file=sys.stderr, flush=True)
     secondary = NodeRPC(next(url for url in RPC_URLS if url != rpc.url))
     identity(secondary, plan)
