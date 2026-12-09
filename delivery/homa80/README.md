@@ -1,0 +1,30 @@
+# Homa placement status and registration
+
+## Check the tree
+
+Run with Python 3.9 or later. Provide the public funding transaction hash and sponsor address for this placement plan.
+
+```sh
+python3 status.py --funding "$FUNDING_TX" --root "$SPONSOR"
+```
+
+The checker reads both BSC nodes at the same finalized block. A registered wallet matches the plan when its recorded upline is correct and the upline's assigned Save or Over slot points back to the wallet. Proof verification and registration are counted separately. The status command runs after the registration window closes as well.
+
+## Use the server launcher
+
+From an Ubuntu or Debian SSH session, set REV to the full Git commit shown on the release, FUNDING_TX to the funding transaction hash, and SPONSOR to the root address. Check the current tree with the following commands.
+
+```sh
+curl -fsSLo server.sh "https://raw.githubusercontent.com/Rezamoradifar/Homasadati/$REV/delivery/homa80/server.sh"
+bash server.sh status "$REV" "$FUNDING_TX" "$SPONSOR"
+```
+
+To register the remaining positions, upload the owner's encrypted BNB-100-Ordered-Private-Keys.zip to the personal server by SFTP. Supply its local path in the registration command.
+
+```sh
+bash server.sh register "$REV" "$FUNDING_TX" "$SPONSOR" "$HOME/homa80/BNB-100-Ordered-Private-Keys.zip"
+```
+
+The launcher prepares the plan from public network data, checks its fixed file digest and simulates the remaining calls. Review the estimate on the server. Type REGISTER 80 and enter the archive password at its hidden prompt to authorize signing on that machine. Each address signs its own proof and registration. The program waits for the finalized receipt and checks the resulting branch before proceeding. A concurrent registration can take a branch between simulation and inclusion. The program stops when it detects a difference.
+
+To return after disconnecting, run `tmux attach -t homa80`. If an earlier run stopped with an uncertain transaction result, check the last printed transaction hash before resuming.
