@@ -4,11 +4,15 @@ import argparse
 import csv
 import getpass
 import hashlib
+import http.client
 import io
 import json
 import re
 import sys
+import ssl
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from collections import defaultdict
 from datetime import datetime, timezone
@@ -22,14 +26,41 @@ from eth_utils import keccak, to_checksum_address
 
 IMMUTABLE_PLAN_SHA = "b1d53349333023027bd62e91822ddc3d8715506bce6c7b29646330500335a03c"
 RPC_URLS = ("https://bsc-rpc.publicnode.com", "https://bsc-dataseed.bnbchain.org")
-FEE_LIMIT = {"verify": 3_350_000_000_000, "register": 9_150_000_000_000}
+FEE_LIMIT = {"verify": 2_975_000_000_000, "register": 9_525_000_000_000}
 ZERO = "0x" + "0" * 40
 NETWORK = 56
+READ_METHODS = frozenset({
+    "eth_chainId", "eth_getBlockByNumber", "eth_getCode", "eth_call", "eth_gasPrice",
+    "eth_simulateV1", "eth_getTransactionCount", "eth_estimateGas", "eth_getTransactionReceipt",
+})
 BNB = 10 ** 18
 
 
 class Stop(Exception):
     pass
+
+
+class TransientRPC(Stop):
+    pass
+
+
+def rpc_error(method, detail):
+    # Provider error messages may include transaction bytes, so expose only a category and code.
+    code = detail.get("code")
+    code = code if type(code) is int else "unknown"
+    message = str(detail.get("message", "")).lower()
+    if "revert" in message or code == 3:
+        return Stop(f"{method}: execution reverted (RPC {code}).")
+    if "nonce too" in message or "underpriced" in message or "insufficient funds" in message:
+        return Stop(f"{method}: node rejected the account nonce, balance or transaction price (RPC {code}).")
+    if method == "eth_sendRawTransaction" and ("already known" in message or "known transaction" == message):
+        return TransientRPC(f"{method}: the node already knows this transaction.")
+    temporarily_unavailable = ("timeout", "timed out", "rate limit", "too many requests", "temporarily unavailable",
+                               "server is busy", "header not found", "missing trie node", "request limit", "historical state",
+                               "state is not available")
+    if code == 429 or any(text in message for text in temporarily_unavailable):
+        return TransientRPC(f"{method}: temporary provider error (RPC {code}).")
+    return Stop(f"{method}: request rejected (RPC {code}).")
 
 
 def require(ok, message):
@@ -88,14 +119,42 @@ class NodeRPC:
         self.url = url
 
     def request(self, method, params):
+        attempts = 3 if method in READ_METHODS else 1
+        for attempt in range(attempts):
+            try:
+                return self._request_once(method, params)
+            except TransientRPC as exc:
+                if attempt + 1 == attempts:
+                    raise
+                print(f"{exc} Retrying read {attempt + 2}/{attempts}.", file=sys.stderr, flush=True)
+                time.sleep(0.5 * 2**attempt)
+
+    def _request_once(self, method, params):
         req = urllib.request.Request(self.url, data=json.dumps(
             {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode(),
             headers={"Content-Type": "application/json", "User-Agent": "HomaPlacement/1.0"})
-        with urllib.request.urlopen(req, timeout=30) as response:
-            result = json.load(response)
-        if "error" in result:
-            raise Stop(f"{method} failed (RPC code {result['error'].get('code')}).")
-        require(result.get("id") == 1 and "result" in result, "Invalid RPC response.")
+        try:
+            with urllib.request.urlopen(req, timeout=30) as response:
+                result = json.load(response)
+        except urllib.error.HTTPError as exc:
+            with exc:
+                try:
+                    body = json.loads(exc.read(4096))
+                except (ValueError, OSError, http.client.HTTPException):
+                    body = None
+                if isinstance(body, dict) and isinstance(body.get("error"), dict):
+                    raise rpc_error(method, body["error"]) from None
+                issue = TransientRPC if exc.code in (408, 425, 429, 500, 502, 503, 504) else Stop
+                raise issue(f"{method}: HTTP {exc.code} from {urllib.parse.urlsplit(self.url).hostname}.") from None
+        except (ssl.SSLCertVerificationError, urllib.error.URLError, OSError,
+                http.client.HTTPException, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            if isinstance(getattr(exc, "reason", exc), ssl.SSLCertVerificationError):
+                raise Stop(f"{method}: RPC TLS certificate could not be verified.") from None
+            raise TransientRPC(f"{method}: {type(exc).__name__} reading {urllib.parse.urlsplit(self.url).hostname}.") from None
+        require(isinstance(result, dict) and result.get("id") == 1, f"{method}: invalid RPC response ID.")
+        if isinstance(result.get("error"), dict):
+            raise rpc_error(method, result["error"])
+        require("result" in result, f"{method}: RPC response has no result.")
         return result["result"]
 
     def head(self, plan):
@@ -195,6 +254,28 @@ def unsigned(plan, row, stage):
             "value": "0x0"}
 
 
+def affordable_gas(stage, price, balance):
+    require(price > 0, "Invalid gas price.")
+    limit = min(300_000, min(balance, FEE_LIMIT[stage]) // price)
+    require(limit >= 21_000, "Fee limit exceeded or insufficient balance.")
+    return limit
+
+
+def simulate(rpc, calls, tag):
+    blocks = [{"calls": calls[i:i + 24]} for i in range(0, len(calls), 24)]
+    result = rpc.request("eth_simulateV1", [{"blockStateCalls": blocks, "validation": True}, tag])
+    require(len(result) == len(blocks) and all(len(actual["calls"]) == len(sent["calls"])
+            for actual, sent in zip(result, blocks)), "Incomplete gas-envelope simulation.")
+    return [call for block in result for call in block["calls"]]
+
+
+def simulated_fee(result, tx, label):
+    require(int(result["status"], 16) == 1, f"{label} failed with the permitted gas limit.")
+    used = int(result["gasUsed"], 16)
+    require(0 < used <= int(tx["gas"], 16), f"{label} returned invalid simulated gas usage.")
+    return used * int(tx["gasPrice"], 16)
+
+
 def preview(rpc, plan):
     tag = rpc.head(plan)
     states = fetch_states(rpc, plan, [plan["root"]] + [row["address"] for row in plan["rows"]], tag)
@@ -210,23 +291,25 @@ def preview(rpc, plan):
     if not steps:
         return {}, states
     gas_price = int(rpc.request("eth_gasPrice", []), 16)
-    require(gas_price > 0, "Invalid gas price.")
-    blocks = [{"calls": [dict(unsigned(plan, row, stage), gas=hex(300_000))
-                         for row, stage in steps[i:i + 24]]} for i in range(0, len(steps), 24)]
-    simulated = rpc.request("eth_simulateV1", [{"blockStateCalls": blocks, "validation": False}, tag])
-    require(len(simulated) == len(blocks) and all(len(block["calls"]) == len(actual["calls"])
-            for block, actual in zip(blocks, simulated)), "Incomplete registration simulation.")
-    calls = [call for block in simulated for call in block["calls"]]
+    calls = []
+    remaining = {addr: state[2] for addr, state in states.items()}
+    for row, stage in steps:
+        addr = row["address"]
+        gas = affordable_gas(stage, gas_price, remaining[addr])
+        calls.append(dict(unsigned(plan, row, stage), gas=hex(gas), gasPrice=hex(gas_price)))
+        remaining[addr] -= gas * gas_price
+    results = simulate(rpc, calls, tag)
     costs = defaultdict(int)
-    for (row, stage), call in zip(steps, calls):
-        require(int(call["status"], 16) == 1, f"Simulation failed for {row['label']} {stage}.")
-        cost = buffered_gas(int(call["gasUsed"], 16)) * gas_price
-        require(0 < cost <= FEE_LIMIT[stage], f"Fee limit exceeded for {row['label']} {stage}.")
-        costs[row["address"]] += cost
-    for address, cost in costs.items():
-        require(states[address][2] >= cost, f"Insufficient BNB for {address}.")
-    print(f"Preview on BSC block {int(tag,16)}: {len(costs)} wallets, {len(steps)} transactions.")
-    print(f"Estimated total with 3% gas buffer: {amount(sum(costs.values()))} BNB.")
+    for (row, stage), tx, result in zip(steps, calls, results):
+        address = row["address"]
+        charge = simulated_fee(result, tx, f"Wallet {row['label']} {stage}")
+        require(charge <= FEE_LIMIT[stage], f"Fee limit exceeded for {row['label']} {stage}.")
+        costs[address] += charge
+        require(costs[address] <= min(sum(FEE_LIMIT.values()), states[address][2]),
+                f"Per-wallet fee or balance limit exceeded for {address}.")
+    maximum = sum(int(tx["gas"], 16) * gas_price for tx in calls)
+    print(f"Preview on BSC block {int(tag,16)}: {len(costs)} wallets, {len(steps)} remaining transactions.")
+    print(f"Predicted remaining fees: {amount(sum(costs.values()))} BNB; maximum remaining fees at this price: {amount(maximum)} BNB.")
     print(f"Maximum per wallet: {amount(sum(FEE_LIMIT.values()))} BNB. All transaction values: 0 BNB.")
     return dict(costs), states
 
@@ -306,10 +389,20 @@ def send_step(rpc, plan, row, stage, account):
     pending = int(rpc.request("eth_getTransactionCount", [address, "pending"]), 16)
     require(nonce == pending, "Existing pending transaction. Wait before resuming.")
     price = int(rpc.request("eth_gasPrice", []), 16)
-    rpc.request("eth_call", [base, "latest"])
-    gas = buffered_gas(int(rpc.request("eth_estimateGas", [base]), 16))
-    total = gas * price
-    require(0 < total <= FEE_LIMIT[stage] and total <= balance, "Fee limit exceeded or insufficient balance.")
+    limit = affordable_gas(stage, price, balance)
+    capped = dict(base, gas=hex(limit), gasPrice=hex(price), nonce=hex(nonce))
+    try:
+        estimate = rpc.request("eth_estimateGas", [capped, tag])
+    except Stop as exc:
+        # Some nodes refuse a capped estimate even though the exact envelope executes successfully.
+        print(f"Gas estimate unavailable ({exc}); simulating the permitted ceiling.", file=sys.stderr, flush=True)
+        gas = limit
+    else:
+        gas = min(limit, buffered_gas(int(estimate, 16)))
+    exact = dict(capped, gas=hex(gas))
+    current = rpc.head(plan)
+    rpc.request("eth_call", [exact, current])
+    simulated_fee(simulate(rpc, [exact], current)[0], exact, f"Wallet {row['label']} {stage}")
     check_root(rpc, plan, rpc.head(plan))
     signed = account.sign_transaction({"chainId": NETWORK, "nonce": nonce, "gasPrice": price, "gas": gas,
                                        "to": base["to"], "value": 0, "data": base["data"]})
@@ -317,15 +410,45 @@ def send_step(rpc, plan, row, stage, account):
     print(f"{row['label']} {stage} https://bscscan.com/tx/{txhash}", flush=True)
     try:
         submitted = rpc.request("eth_sendRawTransaction", ["0x" + bytes(signed.raw_transaction).hex()])
-        require(submitted.lower() == txhash, "Transaction ID mismatch.")
-    except Exception as exc:
-        raise Stop("Broadcast status is uncertain. Check the printed transaction hash before resuming.") from exc
-    receipt = wait_final(rpc, txhash)
-    require(receipt["from"].lower() == address.lower() and receipt["to"].lower() == base["to"].lower(),
+    except TransientRPC as exc:
+        print(f"{exc} Checking the printed transaction hash without resubmitting.", file=sys.stderr, flush=True)
+    else:
+        require(isinstance(submitted, str) and submitted.lower() == txhash,
+                "Unexpected submission hash. Check the printed transaction before resuming.")
+    complete_step(rpc, plan, row, stage, txhash, base["to"])
+
+
+def complete_step(rpc, plan, row, stage, txhash, target):
+    # The secondary only reads the same hash. A contract, receipt or placement mismatch always stops.
+    first_receipt = None
+    try:
+        first_receipt = wait_final(rpc, txhash)
+        check_placement_receipt(rpc, plan, row, stage, target, first_receipt)
+        return
+    except TransientRPC as exc:
+        print(f"{exc} Checking finalized receipt on a second BSC node.", file=sys.stderr, flush=True)
+    secondary = NodeRPC(next(url for url in RPC_URLS if url != rpc.url))
+    identity(secondary, plan)
+    receipt = wait_final(secondary, txhash)
+    if first_receipt is not None:
+        require(receipt["blockHash"] == first_receipt["blockHash"] and
+                receipt["blockNumber"] == first_receipt["blockNumber"], "Nodes disagree on finalized receipt.")
+    check_placement_receipt(secondary, plan, row, stage, target, receipt)
+
+
+def check_placement_receipt(rpc, plan, row, stage, target, receipt):
+    address = row["address"]
+    require(receipt["from"].lower() == address.lower() and receipt["to"].lower() == target.lower(),
             "Receipt sender or destination mismatch.")
     require(int(receipt["gasUsed"], 16) * int(receipt["effectiveGasPrice"], 16) <= FEE_LIMIT[stage],
             "Unexpected receipt cost.")
-    locked = fetch_states(rpc, plan, [address, row["parent"]], receipt["blockNumber"])
+    # A non-archive node may have pruned the receipt block's state by the time it is queried.
+    final = rpc.request("eth_getBlockByNumber", ["finalized", False])
+    require(final and int(final["number"], 16) >= int(receipt["blockNumber"], 16),
+            "Finalized head is behind the receipt.")
+    original = rpc.request("eth_getBlockByNumber", [receipt["blockNumber"], False])
+    require(original and original["hash"] == receipt["blockHash"], "Finalized receipt block hash changed.")
+    locked = fetch_states(rpc, plan, [address, row["parent"]], final["number"])
     if stage == "verify":
         require(locked[address][1], "Final proof status mismatch.")
     else:
@@ -367,7 +490,12 @@ def main():
             continue
         account = accounts.pop(address.lower())
         for stage in ("verify", "register"):
-            send_step(rpc, plan, row, stage, account)
+            try:
+                send_step(rpc, plan, row, stage, account)
+            except Stop as exc:
+                raise Stop(f"Wallet {row['label']}, {stage}: {exc}") from None
+            except (OSError, ValueError, RuntimeError) as exc:
+                raise Stop(f"Wallet {row['label']}, {stage}: {type(exc).__name__}. Check the last printed hash.") from None
     tag = rpc.request("eth_getBlockByNumber", ["finalized", False])["number"]
     completed = fetch_states(rpc, plan, [plan["root"]] + [row["address"] for row in plan["rows"]], tag)
     validate_tree(plan, completed)

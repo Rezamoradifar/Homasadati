@@ -39,3 +39,5 @@ bash server.sh refresh "$REV" --check
 ```
 
 Omit `--check` to review the gas estimate and register after local confirmation. This command runs in the current terminal, including inside an existing tmux session. Leave the password in the interactive archive prompt. If the official allowlist rotates again, repeat the refresh to check eligibility before continuing.
+
+On resume, the runner reads the membership and proof flags and skips completed steps. The preview simulates the remaining calls with their actual gas limits and the current gas price. The maximum combined fee per wallet is 0.0000125 BNB. After submission, the runner checks the printed hash until finalization and verifies the placement against finalized contract state.
