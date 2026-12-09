@@ -20,7 +20,7 @@ from eth_abi import encode, decode
 from eth_account import Account
 from eth_utils import keccak, to_checksum_address
 
-PLAN_SHA = "940867f1517160b166efc87b547f685e365f5067ae29fa35d77394fed781a856"
+IMMUTABLE_PLAN_SHA = "b1d53349333023027bd62e91822ddc3d8715506bce6c7b29646330500335a03c"
 RPC_URLS = ("https://bsc-rpc.publicnode.com", "https://bsc-dataseed.bnbchain.org")
 FEE_LIMIT = {"verify": 3_350_000_000_000, "register": 9_150_000_000_000}
 ZERO = "0x" + "0" * 40
@@ -50,10 +50,13 @@ def encode_call(signature, types=(), values=()):
     return "0x" + (keccak(text=signature)[:4] + encode(types, values)).hex()
 
 
-def load_plan():
-    data = Path(__file__).with_name("wallets.json").read_bytes()
-    require(hashlib.sha256(data).hexdigest() == PLAN_SHA, "Public plan hash mismatch.")
-    plan = json.loads(data)
+def validate_plan(plan):
+    immutable = {k: v for k, v in plan.items() if k != "merkleRoot"}
+    immutable["rows"] = [{k: v for k, v in row.items() if k != "verifyData"} for row in plan["rows"]]
+    canonical = json.dumps(immutable, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    require(hashlib.sha256(canonical).hexdigest() == IMMUTABLE_PLAN_SHA, "Immutable placement plan mismatch.")
+    require(isinstance(plan["merkleRoot"], str) and re.fullmatch(r"0x[0-9a-f]{64}", plan["merkleRoot"])
+            and int(plan["merkleRoot"], 16) != 0, "Invalid Merkle root.")
     seen = {plan["root"]}
     children = defaultdict(list)
     require(len(plan["rows"]) == 80, "Wrong number of positions.")
@@ -74,6 +77,10 @@ def load_plan():
         seen.add(address)
         others.append(address)
     return plan
+
+
+def load_plan():
+    return validate_plan(json.loads(Path(__file__).with_name("wallets.json").read_bytes()))
 
 
 class NodeRPC:
@@ -109,14 +116,18 @@ class NodeRPC:
         return [data for _, data in result]
 
 
+def check_root(rpc, plan, tag):
+    root = rpc.contract_call(plan["contracts"]["bridge"], encode_call("merkleRoot()"), tag)
+    require(root == asbytes(plan["merkleRoot"]), "On-chain allowlist changed.")
+
+
 def identity(rpc, plan):
     require(int(rpc.request("eth_chainId", []), 16) == NETWORK, "Wrong chain.")
     tag = rpc.head(plan)
     for name in ("bridge", "club", "multicall"):
         code = asbytes(rpc.request("eth_getCode", [plan["contracts"][name], tag]))
         require(hashlib.sha256(code).hexdigest() == plan["hashes"][name], "Contract mismatch: " + name)
-    root = rpc.contract_call(plan["contracts"]["bridge"], encode_call("merkleRoot()"), tag)
-    require(root == asbytes(plan["merkleRoot"]), "On-chain allowlist changed.")
+    check_root(rpc, plan, tag)
 
 
 def choose_rpc(plan):
@@ -289,9 +300,6 @@ def send_step(rpc, plan, row, stage, account):
     if stage == "verify" and verified:
         return
     require(stage == "verify" or verified, "Proof not yet accepted.")
-    if stage == "verify":
-        root = rpc.contract_call(plan["contracts"]["bridge"], encode_call("merkleRoot()"), tag)
-        require(root == asbytes(plan["merkleRoot"]), "On-chain allowlist changed.")
     base = unsigned(plan, row, stage)
     require(account.address == address, "Signer mismatch.")
     nonce = int(rpc.request("eth_getTransactionCount", [address, "latest"]), 16)
@@ -302,7 +310,7 @@ def send_step(rpc, plan, row, stage, account):
     gas = buffered_gas(int(rpc.request("eth_estimateGas", [base]), 16))
     total = gas * price
     require(0 < total <= FEE_LIMIT[stage] and total <= balance, "Fee limit exceeded or insufficient balance.")
-    rpc.head(plan)
+    check_root(rpc, plan, rpc.head(plan))
     signed = account.sign_transaction({"chainId": NETWORK, "nonce": nonce, "gasPrice": price, "gas": gas,
                                        "to": base["to"], "value": 0, "data": base["data"]})
     txhash = "0x" + bytes(signed.hash).hex()
